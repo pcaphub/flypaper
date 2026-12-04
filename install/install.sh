@@ -23,6 +23,9 @@
 #   HTTP_EXTRA_PORTS       more ports answered by the web honeypot (nftables redirect), default "81 8000 8081 8088 8443 8888 9000 7547 2375 9200 5601" (+8080 with beelzebub)
 #   CAPTURE_IFACE          default: the default-route interface
 #   SWAP_MB                swap file added when the host has none, default 1024 (0 = skip)
+#   IPV6                   also answer over IPv6, default: auto (on when the kernel has IPv6 enabled).
+#                          Cowrie gets [::] sockets next to its IPv4 ones, OpenCanary binds dual-stack,
+#                          Beelzebub already does. 0 forces IPv4 only.
 #
 # What it does, in order: packages; move sshd to MGMT_SSH_PORT (key auth only
 # when a key is present); firewall; users and directories; Cowrie (SSH 22,
@@ -54,6 +57,7 @@ fi
 : "${WEB_HONEYPOT_SCRIPT:=https://raw.githubusercontent.com/pcaphub/flypaper/main/install/web-honeypot.sh}"
 : "${CAPTURE_IFACE:=}"
 : "${SWAP_MB:=1024}"
+: "${IPV6:=auto}"
 REPO="pcaphub/flypaper"
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -77,6 +81,14 @@ if [ -z "$CAPTURE_IFACE" ]; then
   CAPTURE_IFACE=$(ip -o route show default | awk '{print $5}' | head -1)
   [ -n "$CAPTURE_IFACE" ] || die "could not detect the default interface; set CAPTURE_IFACE"
 fi
+# IPv6 listeners need the kernel side to exist, or the [::] binds fail and
+# take the IPv4 sockets of the same unit down with them. A host with IPv6
+# enabled but no global address is fine: the sockets bind, nothing arrives.
+case "$IPV6" in
+  auto) if [ -f /proc/net/if_inet6 ] && [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" = 0 ]; then IPV6=1; else IPV6=0; fi ;;
+  0|1) ;;
+  *) die "IPV6 must be auto, 0 or 1" ;;
+esac
 
 # ---------------------------------------------------------------- packages
 log "Installing packages"
@@ -196,6 +208,12 @@ fi
 # Cowrie's bundled defaults. Do not run "cowrie init": it writes a full copy of
 # the defaults there, which would shadow this file.
 install -d -o cowrie -g cowrie -m 0750 /opt/cowrie/etc /opt/cowrie/var
+IPV6_SSH_ENDPOINT= IPV6_TELNET_ENDPOINT= IPV6_COWRIE_SOCKETS=
+if [ "$IPV6" = 1 ]; then
+  IPV6_SSH_ENDPOINT=" systemd:domain=INET6:index=2"
+  IPV6_TELNET_ENDPOINT=" systemd:domain=INET6:index=3"
+  IPV6_COWRIE_SOCKETS=$'ListenStream=[::]:22\nListenStream=[::]:23\nBindIPv6Only=ipv6-only\n'
+fi
 cat > /opt/cowrie/etc/cowrie.cfg <<EOF
 # flypaper: operator overrides on top of Cowrie's bundled defaults
 [honeypot]
@@ -209,20 +227,23 @@ auth_class_parameters = 2, 5, 10
 
 [ssh]
 enabled = true
-# ports come from cowrie.socket (22 then 23)
-listen_endpoints = systemd:domain=INET:index=0
+# ports come from cowrie.socket: 0.0.0.0:22, 0.0.0.0:23, then [::]:22, [::]:23 when IPV6=1
+listen_endpoints = systemd:domain=INET:index=0${IPV6_SSH_ENDPOINT}
 version = SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13
 
 [telnet]
 enabled = true
-listen_endpoints = systemd:domain=INET:index=1
+listen_endpoints = systemd:domain=INET:index=1${IPV6_TELNET_ENDPOINT}
 
 [output_jsonlog]
 enabled = true
 logfile = /var/log/cowrie/cowrie.json
 epoch_timestamp = false
 EOF
-cat > /etc/systemd/system/cowrie.socket <<'EOF'
+# Separate IPv6-only sockets rather than one dual-stack socket per port: the
+# IPv4 path stays exactly as it was (no v4-mapped addresses in cowrie.json),
+# and Cowrie's systemd endpoint wants the address family named per fd.
+cat > /etc/systemd/system/cowrie.socket <<EOF
 [Unit]
 Description=Cowrie SSH and Telnet honeypot sockets
 PartOf=cowrie.service
@@ -230,7 +251,7 @@ PartOf=cowrie.service
 [Socket]
 ListenStream=0.0.0.0:22
 ListenStream=0.0.0.0:23
-NoDelay=true
+${IPV6_COWRIE_SOCKETS}NoDelay=true
 
 [Install]
 WantedBy=sockets.target
@@ -285,9 +306,15 @@ if [ ! -x /opt/opencanary/env/bin/twistd ] || [ ! -f /opt/opencanary/env/bin/ope
   "
 fi
 oc_enabled() { case " $OPENCANARY_SERVICES " in *" $1 "*) echo true;; *) echo false;; esac; }
+# "::" is a dual-stack bind (the kernel default, bindv6only=0): IPv4 clients
+# then appear in opencanary.log as ::ffff:a.b.c.d, which the collector reads
+# as the IPv4 address. Empty keeps Twisted's IPv4-only default. The SMB
+# banner module has no bind setting and stays IPv4.
+OC_LISTEN_ADDR=; [ "$IPV6" = 1 ] && OC_LISTEN_ADDR="::"
 cat > /etc/opencanaryd/opencanary.conf <<EOF
 {
   "device.node_id": "flypaper-${FLYPAPER_NAME}",
+  "device.listen_addr": "$OC_LISTEN_ADDR",
   "ip.ignorelist": [],
   "logtype.ignorelist": [],
   "ssh.enabled": false,
@@ -528,6 +555,14 @@ done
 for p in 22 23 "${HONEY_PORTS[@]}"; do
   if ss -ltun "sport = :$p" | grep -Eq 'LISTEN|UNCONN'; then echo "  ok    port $p listening"; else echo "  FAIL  port $p not listening"; rc=1; fi
 done
+if [ "$IPV6" = 1 ]; then
+  v6ports="22 23"; [ "$(oc_enabled ftp)" = true ] && v6ports="$v6ports 21"
+  for p in $v6ports; do
+    if ss -ltn -f inet6 "sport = :$p" | grep -q LISTEN; then echo "  ok    port $p listening on IPv6"; else echo "  FAIL  port $p not listening on IPv6"; rc=1; fi
+  done
+else
+  echo "  info  IPv6 listeners off (IPV6=$IPV6)"
+fi
 sleep 5
 if ls /var/lib/flypaper/ring/ring_*.pcap* >/dev/null 2>&1; then echo "  ok    ring buffer writing"; else echo "  FAIL  no ring file yet"; rc=1; fi
 runuser -u flypaper -- /usr/local/bin/flypaper -config /etc/flypaper/config.yaml check | sed 's/^/  /' || rc=1

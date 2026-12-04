@@ -50,3 +50,27 @@ func TestReadOpenCanary_MSSQLAndBanner(t *testing.T) {
 		t.Errorf("client event lost source or time: %+v", clients[0])
 	}
 }
+
+// OpenCanary bound dual-stack ("device.listen_addr": "::", the installer's
+// IPV6=1 setting) writes IPv4 clients as v4-mapped addresses. The collector
+// pairs log events with packets by the address string, so the mapped form
+// has to read back as the plain IPv4 address the capture carries, and a
+// native IPv6 client has to come through unchanged.
+func TestReadOpenCanary_DualStackAddresses(t *testing.T) {
+	const lines = `{"dst_host": "::ffff:10.0.0.5", "dst_port": 21, "local_time": "2026-12-04 00:30:00.000000", "logdata": {"PASSWORD": "x", "USERNAME": "test"}, "logtype": 2000, "node_id": "flypaper-fptest", "src_host": "::ffff:203.0.113.5", "src_port": 40001, "utc_time": "2026-12-04 00:30:00.000000"}
+{"dst_host": "2001:db8::10", "dst_port": 21, "local_time": "2026-12-04 00:30:01.000000", "logdata": {"PASSWORD": "x", "USERNAME": "test"}, "logtype": 2000, "node_id": "flypaper-fptest", "src_host": "2001:db8:1::7", "src_port": 40002, "utc_time": "2026-12-04 00:30:01.000000"}
+`
+	evs, err := ReadOpenCanary(strings.NewReader(lines))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 {
+		t.Fatalf("got %d events: %+v", len(evs), evs)
+	}
+	if got := evs[0].SrcIP.String(); got != "203.0.113.5" {
+		t.Errorf("v4-mapped source read as %q, want 203.0.113.5", got)
+	}
+	if got := evs[1].SrcIP.String(); got != "2001:db8:1::7" {
+		t.Errorf("IPv6 source read as %q", got)
+	}
+}
